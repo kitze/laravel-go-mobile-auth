@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"mime"
 	"net/http"
@@ -105,12 +106,13 @@ func (s *Service) Register(app *laravel.Registrar) error {
 	app.Services(s)
 
 	if cfg.MountRoutes {
+		preserve := web.MiddlewareFunc(preserveWebRequest)
 		app.Bare(func(route *routing.Router, _ *config.Config) {
 			route.Get(cfg.CodePath, s.handleIssueCode).Name("mobileauth.code.get")
-			route.Handle("POST "+cfg.CodePath, rawHandler(s.handleIssueCode)).Name("mobileauth.code.post")
-			route.Handle("POST "+cfg.ExchangePath, rawHandler(s.handleExchange)).Name("mobileauth.exchange")
+			route.Handle("POST "+cfg.CodePath, rawHandler(s.handleIssueCode)).Middleware(preserve).Name("mobileauth.code.post")
+			route.Handle("POST "+cfg.ExchangePath, rawHandler(s.handleExchange)).Middleware(preserve).Name("mobileauth.exchange")
 			route.Get(cfg.MePath, s.handleMe).Middleware(Middleware{Service: s}).Name("mobileauth.me")
-			route.Handle("POST "+cfg.LogoutPath, rawHandler(s.handleLogout)).Middleware(Middleware{Service: s}).Name("mobileauth.logout")
+			route.Handle("POST "+cfg.LogoutPath, rawHandler(s.handleLogout)).Middleware(preserve, Middleware{Service: s}).Name("mobileauth.logout")
 		})
 	}
 
@@ -325,6 +327,10 @@ func (s *Service) ExchangeCodeForSession(
 	if err != nil {
 		return "", nil, err
 	}
+	if strings.TrimSpace(userID) == "" {
+		_, _ = store.DeleteSessionByID(ctx, sess.ID)
+		return "", nil, ErrInvalidUserID
+	}
 
 	return userID, &IssuedSession{
 		SessionID: sess.ID,
@@ -392,10 +398,19 @@ func (s *Service) ResolveSession(ctx context.Context, token string) (*ResolvedSe
 		return nil, err
 	}
 
+	if strings.TrimSpace(sess.UserID) == "" {
+		return nil, nil
+	}
+
 	now := cfg.now()
 	maxExpiresAt := sess.CreatedAt.Add(cfg.SessionMaxLifetime)
-	if !now.Before(sess.ExpiresAt) || !now.Before(maxExpiresAt) {
+	if !now.Before(maxExpiresAt) {
 		_, _ = store.DeleteSessionByID(ctx, sess.ID)
+		return nil, nil
+	}
+	if !now.Before(sess.ExpiresAt) {
+		// Do not unconditionally delete on idle expiry here: a concurrent
+		// request may have renewed the session since our snapshot read.
 		return nil, nil
 	}
 
@@ -593,7 +608,7 @@ func (s *Service) handleIssueCode(r *web.Request) *web.Response {
 		}
 	}
 
-	if r.Method == http.MethodGet && responseMode != "json" && !r.Accepts("application/json") {
+	if r.Method == http.MethodGet && responseMode != "json" && !r.WantsJSON() {
 		u, err := url.Parse(redirectURI)
 		if err != nil {
 			return web.Abort(http.StatusBadRequest)
@@ -708,7 +723,13 @@ func (s *Service) handleLogout(r *web.Request) *web.Response {
 	var body struct {
 		AllDevices bool `json:"all_devices"`
 	}
-	flat, _ := parseBodyFormOrJSON(r, &body)
+	flat, err := parseBodyFormOrJSON(r, &body)
+	if err != nil {
+		return web.JSON(map[string]any{
+			"error":   "invalid_request",
+			"message": "Malformed logout request body.",
+		}).WithStatus(http.StatusBadRequest).WithHeader("Cache-Control", "no-store")
+	}
 	allDevices := body.AllDevices
 	if flat != nil && strings.EqualFold(flat["all_devices"], "true") {
 		allDevices = true
@@ -769,18 +790,54 @@ func parseBodyFormOrJSON(r *web.Request, dst any) (map[string]string, error) {
 	return flat, nil
 }
 
+type origWebRequestKey struct{}
+
+func preserveWebRequest(r *web.Request, next web.Next) *web.Response {
+	return next(r.WithContext(context.WithValue(r.Context(), origWebRequestKey{}, r)))
+}
+
 func rawHandler(h web.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		origCtx := r.Context()
-		res := h(web.NewRequest(r).WithContext(origCtx))
+		var req *web.Request
+		if orig, ok := origCtx.Value(origWebRequestKey{}).(*web.Request); ok && orig != nil {
+			req = orig.WithHTTP(r)
+		} else {
+			req = web.NewRequest(r).WithContext(origCtx)
+		}
+		res := h(req)
 		if res == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"server_error","message":"Internal server error."}`))
 			return
 		}
 		if res.Header != nil {
 			maps.Copy(w.Header(), res.Header)
 		}
 		status := res.Status
+		if cause := res.Cause(); cause != nil {
+			if status == 0 || status == http.StatusOK {
+				status = http.StatusInternalServerError
+			}
+			if status >= 500 {
+				slog.ErrorContext(origCtx, "mobileauth: handler error", "err", cause)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(status)
+			errCode := "request_error"
+			errMsg := http.StatusText(status)
+			if status >= 500 {
+				errCode = "server_error"
+				errMsg = "Internal server error."
+			}
+			if payload, err := json.Marshal(map[string]any{"error": errCode, "message": errMsg}); err == nil {
+				_, _ = w.Write(payload)
+			}
+			return
+		}
 		if status == 0 {
 			status = http.StatusOK
 		}

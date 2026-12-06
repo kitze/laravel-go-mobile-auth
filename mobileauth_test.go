@@ -470,3 +470,162 @@ func TestRawHandlerPreservesLaravelContext(t *testing.T) {
 		t.Fatalf("me status=%d loaderSawService=%v body=%s", recMe.Code, loaderSawService, recMe.Body.String())
 	}
 }
+
+func TestMobileAuthHardeningFixes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	setClock := func(t2 time.Time) {
+		mu.Lock()
+		defer mu.Unlock()
+		now = t2
+	}
+
+	var postReqID string
+	var failResolver atomic.Bool
+	svc := mobileauth.New(func(cfg *mobileauth.Config) {
+		cfg.Now = clock
+		cfg.AllowedRedirectURIs = []string{"com.example.app:/cb"}
+		cfg.UserResolver = func(r *web.Request) (string, error) {
+			if failResolver.Load() {
+				return "", errors.New("resolver db failure")
+			}
+			postReqID = r.ID()
+			return "user-1", nil
+		}
+	})
+	app := newTestApp(t, svc, nil)
+
+	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	challenge := mobileauth.SHA256Base64URL(verifier)
+
+	// 1. Real browser Accept header containing */* must redirect (302), not return JSON.
+	getURL := "/mobile/auth/code?redirect_uri=" + url.QueryEscape("com.example.app:/cb") +
+		"&code_challenge=" + url.QueryEscape(challenge) +
+		"&code_challenge_method=S256&state=s1"
+	browserReq := httptest.NewRequest(http.MethodGet, getURL, nil)
+	browserReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	browserRec := httptest.NewRecorder()
+	app.ServeHTTP(browserRec, browserReq)
+	if browserRec.Code != http.StatusFound || !strings.HasPrefix(browserRec.Header().Get("Location"), "com.example.app:/cb?") {
+		t.Fatalf("browser Accept redirect failed: status=%d loc=%q body=%s", browserRec.Code, browserRec.Header().Get("Location"), browserRec.Body.String())
+	}
+
+	// Explicit Accept: application/json still returns JSON.
+	jsonReq := httptest.NewRequest(http.MethodGet, getURL, nil)
+	jsonReq.Header.Set("Accept", "application/json")
+	jsonRec := httptest.NewRecorder()
+	app.ServeHTTP(jsonRec, jsonReq)
+	if jsonRec.Code != http.StatusOK || !strings.Contains(jsonRec.Body.String(), `"code"`) {
+		t.Fatalf("json Accept failed: status=%d body=%s", jsonRec.Code, jsonRec.Body.String())
+	}
+
+	// 2. POST /mobile/auth/code preserves original Laravel *web.Request state (non-empty request ID matching header).
+	postRec, _ := doJSON(t, app, http.MethodPost, "/mobile/auth/code", map[string]any{
+		"redirect_uri":          "com.example.app:/cb",
+		"code_challenge":        challenge,
+		"code_challenge_method": "S256",
+	}, nil)
+	if postRec.Code != http.StatusOK {
+		t.Fatalf("POST /mobile/auth/code status=%d body=%s", postRec.Code, postRec.Body.String())
+	}
+	if postReqID == "" {
+		t.Fatal("expected preserved Laravel *web.Request ID inside POST UserResolver")
+	}
+
+	// 3. rawHandler renders JSON error body on web.Fail instead of bodyless 500.
+	failResolver.Store(true)
+	errRec, errBody := doJSON(t, app, http.MethodPost, "/mobile/auth/code", map[string]any{
+		"redirect_uri":   "com.example.app:/cb",
+		"code_challenge": challenge,
+	}, nil)
+	failResolver.Store(false)
+	if errRec.Code != http.StatusInternalServerError || errBody["error"] != "server_error" {
+		t.Fatalf("rawHandler Fail error: status=%d body=%s", errRec.Code, errRec.Body.String())
+	}
+
+	// 4. Malformed logout body ({"all_devices":"true"}) returns 400 and does NOT revoke session.
+	issued, err := svc.CreateSession(ctx, "user-1", mobileauth.PlatformIOS, "Phone")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	badLogoutRec, badLogoutBody := doJSON(t, app, http.MethodPost, "/api/mobile/auth/logout", map[string]any{
+		"all_devices": "true",
+	}, map[string]string{"Authorization": "Bearer " + issued.Token})
+	if badLogoutRec.Code != http.StatusBadRequest || badLogoutBody["error"] != "invalid_request" {
+		t.Fatalf("malformed logout: status=%d body=%v", badLogoutRec.Code, badLogoutBody)
+	}
+	// Session must still be valid!
+	stillValid, err := svc.ResolveSession(ctx, issued.Token)
+	if err != nil || stillValid == nil {
+		t.Fatalf("session was revoked despite malformed logout body: sess=%v err=%v", stillValid, err)
+	}
+
+	// 5. Replacing a session ID with a new token hash must invalidate the old token hash.
+	store := mobileauth.NewMemoryStore()
+	oldTok := "zts_mob_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	newTok := "zts_mob_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if err := store.SaveSession(ctx, &mobileauth.Session{
+		ID: "s-rot", TokenHash: mobileauth.HashToken(oldTok), UserID: "u1", Platform: mobileauth.PlatformIOS,
+		CreatedAt: now, UpdatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveSession old: %v", err)
+	}
+	if err := store.SaveSession(ctx, &mobileauth.Session{
+		ID: "s-rot", TokenHash: mobileauth.HashToken(newTok), UserID: "u1", Platform: mobileauth.PlatformIOS,
+		CreatedAt: now, UpdatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveSession new: %v", err)
+	}
+	if _, err := store.FindSessionByHash(ctx, mobileauth.HashToken(oldTok)); !errors.Is(err, mobileauth.ErrNotFound) {
+		t.Fatalf("old token hash remained valid after replacement: err=%v", err)
+	}
+	if s, err := store.FindSessionByHash(ctx, mobileauth.HashToken(newTok)); err != nil || s.ID != "s-rot" {
+		t.Fatalf("new token hash lookup failed: s=%+v err=%v", s, err)
+	}
+
+	// 6. Idle-expired ResolveSession snapshot must NOT unconditionally delete a session from store.
+	idleSvc := mobileauth.New(func(cfg *mobileauth.Config) {
+		cfg.Now = clock
+		cfg.SessionTTL = 10 * time.Minute
+		cfg.SessionMaxLifetime = time.Hour
+		cfg.RenewAfter = time.Minute
+		cfg.Store = store
+	})
+	sessIssued, err := idleSvc.CreateSession(ctx, "u-idle", mobileauth.PlatformIOS, "iPhone")
+	if err != nil {
+		t.Fatalf("CreateSession idle: %v", err)
+	}
+	setClock(now.Add(11 * time.Minute)) // past idle TTL (10m), before max lifetime (1h)
+	if res, err := idleSvc.ResolveSession(ctx, sessIssued.Token); err != nil || res != nil {
+		t.Fatalf("expected nil for idle-expired session, got (%+v, %v)", res, err)
+	}
+	// Record should still exist in store (avoiding race against concurrent renewal) until PruneExpired runs.
+	if _, err := store.FindSessionByHash(ctx, mobileauth.HashToken(sessIssued.Token)); err != nil {
+		t.Fatalf("idle expiry should not unconditionally delete session on stale read: %v", err)
+	}
+
+	// 7. Opportunistic expiration pruning prevents unbounded MemoryStore growth.
+	for i := range 300 {
+		tIssue := now.Add(time.Duration(i) * 10 * time.Minute)
+		setClock(tIssue)
+		if _, err := svc.IssueAuthCode(ctx, "user-prune", "com.example.app:/cb", challenge); err != nil {
+			t.Fatalf("IssueAuthCode %d: %v", i, err)
+		}
+	}
+	// After 300 issues spaced 10m apart (CodeTTL=5m), opportunistic sweep should have pruned earlier expired codes.
+	remCodes, _, err := svc.PruneExpired(ctx)
+	if err != nil {
+		t.Fatalf("PruneExpired: %v", err)
+	}
+	if remCodes >= 256 {
+		t.Fatalf("expected opportunistic sweep to bound expired codes, still had %d unpruned", remCodes)
+	}
+}

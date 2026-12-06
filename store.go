@@ -16,6 +16,7 @@ type Store interface {
 
 	// ExchangeAuthCode atomically verifies redirectURI + PKCE S256 challenge,
 	// consumes the unexpired auth code, and persists session in one atomic operation.
+	// Implementations MUST populate session.UserID = code.UserID before persisting.
 	// Returns the matched userID, or ErrInvalidCode without burning the code on mismatch.
 	ExchangeAuthCode(
 		ctx context.Context,
@@ -33,6 +34,8 @@ type Store interface {
 	PruneExpired(ctx context.Context, now time.Time) (prunedCodes int64, prunedSessions int64, err error)
 }
 
+const defaultMemoryPruneThreshold = 256
+
 // MemoryStore is a thread-safe in-memory implementation of Store.
 type MemoryStore struct {
 	mu             sync.RWMutex
@@ -40,6 +43,7 @@ type MemoryStore struct {
 	codesByHash    map[string]string
 	sessionsByID   map[string]*Session
 	sessionsByHash map[string]string
+	pruneThreshold int
 }
 
 // NewMemoryStore creates an initialized MemoryStore.
@@ -49,6 +53,7 @@ func NewMemoryStore() *MemoryStore {
 		codesByHash:    make(map[string]string),
 		sessionsByID:   make(map[string]*Session),
 		sessionsByHash: make(map[string]string),
+		pruneThreshold: defaultMemoryPruneThreshold,
 	}
 }
 
@@ -69,8 +74,23 @@ func cloneSession(s *Session) *Session {
 }
 
 func (m *MemoryStore) SaveAuthCode(_ context.Context, code *AuthCode) error {
+	if code == nil || code.ID == "" || code.CodeHash == "" {
+		return ErrInvalidCode
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if !code.CreatedAt.IsZero() {
+		m.maybePruneLocked(code.CreatedAt)
+	}
+	if existingID, exists := m.codesByHash[code.CodeHash]; exists && existingID != code.ID {
+		return ErrInvalidCode
+	}
+	if prev, exists := m.codesByID[code.ID]; exists && prev.CodeHash != code.CodeHash {
+		if m.codesByHash[prev.CodeHash] == code.ID {
+			delete(m.codesByHash, prev.CodeHash)
+		}
+	}
 	cp := cloneAuthCode(code)
 	m.codesByID[cp.ID] = cp
 	m.codesByHash[cp.CodeHash] = cp.ID
@@ -85,7 +105,7 @@ func (m *MemoryStore) FindAuthCodeByHash(_ context.Context, codeHash string) (*A
 		return nil, ErrNotFound
 	}
 	code, ok := m.codesByID[id]
-	if !ok {
+	if !ok || code.CodeHash != codeHash {
 		return nil, ErrNotFound
 	}
 	return cloneAuthCode(code), nil
@@ -123,15 +143,26 @@ func (m *MemoryStore) ExchangeAuthCode(
 		return "", ErrInvalidCode
 	}
 	code, ok := m.codesByID[id]
-	if !ok {
+	if !ok || code.CodeHash != codeHash {
 		return "", ErrInvalidCode
 	}
 
-	if !now.Before(code.ExpiresAt) || code.RedirectURI != redirectURI {
+	if !now.Before(code.ExpiresAt) {
+		delete(m.codesByHash, code.CodeHash)
+		delete(m.codesByID, code.ID)
+		return "", ErrInvalidCode
+	}
+	if code.RedirectURI != redirectURI {
 		return "", ErrInvalidCode
 	}
 	if !constantTimeEqual(computedChallenge, code.CodeChallenge) {
 		// Wrong verifier fails without burning the pending code.
+		return "", ErrInvalidCode
+	}
+	if session == nil || session.ID == "" || session.TokenHash == "" {
+		return "", ErrInvalidCode
+	}
+	if existingID, exists := m.sessionsByHash[session.TokenHash]; exists && existingID != session.ID {
 		return "", ErrInvalidCode
 	}
 
@@ -139,6 +170,12 @@ func (m *MemoryStore) ExchangeAuthCode(
 	delete(m.codesByHash, code.CodeHash)
 	delete(m.codesByID, code.ID)
 
+	m.maybePruneLocked(now)
+	if prev, exists := m.sessionsByID[session.ID]; exists && prev.TokenHash != session.TokenHash {
+		if m.sessionsByHash[prev.TokenHash] == session.ID {
+			delete(m.sessionsByHash, prev.TokenHash)
+		}
+	}
 	cp := cloneSession(session)
 	cp.UserID = code.UserID
 	m.sessionsByID[cp.ID] = cp
@@ -148,8 +185,23 @@ func (m *MemoryStore) ExchangeAuthCode(
 }
 
 func (m *MemoryStore) SaveSession(_ context.Context, session *Session) error {
+	if session == nil || session.ID == "" || session.TokenHash == "" {
+		return ErrInvalidCode
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if !session.CreatedAt.IsZero() {
+		m.maybePruneLocked(session.CreatedAt)
+	}
+	if existingID, exists := m.sessionsByHash[session.TokenHash]; exists && existingID != session.ID {
+		return ErrInvalidCode
+	}
+	if prev, exists := m.sessionsByID[session.ID]; exists && prev.TokenHash != session.TokenHash {
+		if m.sessionsByHash[prev.TokenHash] == session.ID {
+			delete(m.sessionsByHash, prev.TokenHash)
+		}
+	}
 	cp := cloneSession(session)
 	m.sessionsByID[cp.ID] = cp
 	m.sessionsByHash[cp.TokenHash] = cp.ID
@@ -164,7 +216,7 @@ func (m *MemoryStore) FindSessionByHash(_ context.Context, tokenHash string) (*S
 		return nil, ErrNotFound
 	}
 	sess, ok := m.sessionsByID[id]
-	if !ok {
+	if !ok || sess.TokenHash != tokenHash {
 		return nil, ErrNotFound
 	}
 	return cloneSession(sess), nil
@@ -235,20 +287,40 @@ func (m *MemoryStore) PruneExpired(_ context.Context, now time.Time) (int64, int
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	prunedCodes, prunedSessions := m.pruneExpiredLocked(now)
+	return prunedCodes, prunedSessions, nil
+}
+
+func (m *MemoryStore) maybePruneLocked(now time.Time) {
+	if m.pruneThreshold < defaultMemoryPruneThreshold {
+		m.pruneThreshold = defaultMemoryPruneThreshold
+	}
+	if len(m.codesByID)+len(m.sessionsByID) < m.pruneThreshold {
+		return
+	}
+	m.pruneExpiredLocked(now)
+	m.pruneThreshold = max(defaultMemoryPruneThreshold, (len(m.codesByID)+len(m.sessionsByID))*2)
+}
+
+func (m *MemoryStore) pruneExpiredLocked(now time.Time) (int64, int64) {
 	var prunedCodes, prunedSessions int64
 	for id, code := range m.codesByID {
 		if !now.Before(code.ExpiresAt) {
-			delete(m.codesByHash, code.CodeHash)
+			if m.codesByHash[code.CodeHash] == id {
+				delete(m.codesByHash, code.CodeHash)
+			}
 			delete(m.codesByID, id)
 			prunedCodes++
 		}
 	}
 	for id, sess := range m.sessionsByID {
 		if !now.Before(sess.ExpiresAt) {
-			delete(m.sessionsByHash, sess.TokenHash)
+			if m.sessionsByHash[sess.TokenHash] == id {
+				delete(m.sessionsByHash, sess.TokenHash)
+			}
 			delete(m.sessionsByID, id)
 			prunedSessions++
 		}
 	}
-	return prunedCodes, prunedSessions, nil
+	return prunedCodes, prunedSessions
 }
