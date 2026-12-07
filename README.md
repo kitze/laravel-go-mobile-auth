@@ -180,7 +180,12 @@ PKCE S256 authorization code exchange and hashed opaque bearer sessions for nati
     </td>
   </tr>
   <tr>
-    <td width="100%" colspan="3" valign="top">
+    <td width="33%" valign="top">
+      <a href="https://www.canopyapi.co/?ref=kitze%2Flaravel-go-mobile-auth"><img src="https://raw.githubusercontent.com/canopy-api/canopy-api-mcp/main/assets/chatgpt/directory-logo-dark.png" width="40" alt="Canopy API logo"></a><br>
+      <strong><a href="https://www.canopyapi.co/?ref=kitze%2Flaravel-go-mobile-auth">Canopy API</a></strong><br>
+      Give AI agents live Amazon product data: search, prices, offers, deals, and sales estimates through one MCP server.
+    </td>
+    <td width="67%" colspan="2" valign="top">
       <strong><a href="https://www.kitze.io/sponsors?ref=kitze%2Flaravel-go-mobile-auth">Your product here</a></strong><br>
       Reach developers in every kitze repo.
     </td>
