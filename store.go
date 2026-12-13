@@ -176,8 +176,8 @@ func (m *MemoryStore) ExchangeAuthCode(
 			delete(m.sessionsByHash, prev.TokenHash)
 		}
 	}
+	session.UserID = code.UserID
 	cp := cloneSession(session)
-	cp.UserID = code.UserID
 	m.sessionsByID[cp.ID] = cp
 	m.sessionsByHash[cp.TokenHash] = cp.ID
 

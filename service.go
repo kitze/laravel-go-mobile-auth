@@ -24,6 +24,8 @@ import (
 
 const maxRequestBodyBytes = 1 << 20 // 1 MiB
 
+var errBodyTooLarge = errors.New("request body too large")
+
 type sessionContextKey struct{}
 
 // WithSession returns a context carrying the authenticated mobile session.
@@ -37,32 +39,29 @@ func SessionFromContext(ctx context.Context) (*ResolvedSession, bool) {
 	return sess, ok && sess != nil
 }
 
-// Service manages mobile PKCE auth codes, bearer sessions, HTTP handlers, and middleware.
-// It implements laravel.Package.
-type Service struct {
-	configure []func(*Config)
-
-	mu           sync.RWMutex
-	cfg          Config
-	allowedURIs  []string
-	configErr    error
-	store        Store
+type configOverrides struct {
+	tokenPrefix         bool
+	allowedRedirectURIs bool
+	codeTTL             bool
+	sessionTTL          bool
+	sessionMaxLifetime  bool
+	renewAfter          bool
+	appName             bool
 }
 
-// New creates a new mobileauth Service and laravel.Package.
-func New(configure ...func(*Config)) *Service {
-	s := &Service{configure: configure}
-	s.applyConfig(DefaultConfig())
-	return s
-}
-
-func (s *Service) applyConfig(base Config) {
-	cfg := base
-	for _, fn := range s.configure {
-		if fn != nil {
-			fn(&cfg)
-		}
+func diffConfigOverrides(base, cfg Config) configOverrides {
+	return configOverrides{
+		tokenPrefix:         cfg.TokenPrefix != base.TokenPrefix,
+		allowedRedirectURIs: !slices.Equal(cfg.AllowedRedirectURIs, base.AllowedRedirectURIs),
+		codeTTL:             cfg.CodeTTL != base.CodeTTL,
+		sessionTTL:          cfg.SessionTTL != base.SessionTTL,
+		sessionMaxLifetime:  cfg.SessionMaxLifetime != base.SessionMaxLifetime,
+		renewAfter:          cfg.RenewAfter != base.RenewAfter,
+		appName:             cfg.AppName != base.AppName,
 	}
+}
+
+func applyDefaultPaths(cfg *Config) {
 	if cfg.CodePath == "" {
 		cfg.CodePath = DefaultCodePath
 	}
@@ -75,7 +74,56 @@ func (s *Service) applyConfig(base Config) {
 	if cfg.LogoutPath == "" {
 		cfg.LogoutPath = DefaultLogoutPath
 	}
+}
 
+// Service manages mobile PKCE auth codes, bearer sessions, HTTP handlers, and middleware.
+// It implements laravel.Package.
+type Service struct {
+	configure []func(*Config)
+
+	initMu      sync.Mutex
+	initialized bool
+	overrides   configOverrides
+
+	mu          sync.RWMutex
+	cfg         Config
+	allowedURIs []string
+	configErr   error
+	store       Store
+}
+
+// New creates a new mobileauth Service and laravel.Package.
+func New(configure ...func(*Config)) *Service {
+	return &Service{configure: configure}
+}
+
+func (s *Service) ensureInitialized() {
+	s.mu.RLock()
+	if s.initialized {
+		s.mu.RUnlock()
+		return
+	}
+	s.mu.RUnlock()
+
+	s.initMu.Lock()
+	defer s.initMu.Unlock()
+
+	s.mu.RLock()
+	if s.initialized {
+		s.mu.RUnlock()
+		return
+	}
+	s.mu.RUnlock()
+
+	base := DefaultConfig()
+	cfg := base
+	for _, fn := range s.configure {
+		if fn != nil {
+			fn(&cfg)
+		}
+	}
+	overrides := diffConfigOverrides(base, cfg)
+	applyDefaultPaths(&cfg)
 	uris, err := cfg.Validate()
 
 	s.mu.Lock()
@@ -88,11 +136,83 @@ func (s *Service) applyConfig(base Config) {
 	s.cfg = cfg
 	s.allowedURIs = uris
 	s.configErr = err
+	s.overrides = overrides
+	s.initialized = true
 }
 
 // Register installs the mobileauth service and mounts its HTTP endpoints on a Laravel app.
 func (s *Service) Register(app *laravel.Registrar) error {
-	s.applyConfig(configFromEnv(app.Env()))
+	envCfg, envErr := configFromEnv(app.Env())
+
+	s.initMu.Lock()
+	s.mu.RLock()
+	alreadyInit := s.initialized
+	s.mu.RUnlock()
+
+	if !alreadyInit {
+		cfg := envCfg
+		for _, fn := range s.configure {
+			if fn != nil {
+				fn(&cfg)
+			}
+		}
+		overrides := diffConfigOverrides(envCfg, cfg)
+		applyDefaultPaths(&cfg)
+		uris, valErr := cfg.Validate()
+		cfgErr := envErr
+		if cfgErr == nil {
+			cfgErr = valErr
+		}
+
+		s.mu.Lock()
+		if cfg.Store != nil {
+			s.store = cfg.Store
+		} else if s.store == nil {
+			s.store = NewMemoryStore()
+		}
+		s.cfg = cfg
+		s.allowedURIs = uris
+		s.configErr = cfgErr
+		s.overrides = overrides
+		s.initialized = true
+		s.mu.Unlock()
+	} else {
+		s.mu.Lock()
+		cfg := s.cfg
+		ov := s.overrides
+		if !ov.tokenPrefix {
+			cfg.TokenPrefix = envCfg.TokenPrefix
+		}
+		if !ov.allowedRedirectURIs {
+			cfg.AllowedRedirectURIs = slices.Clone(envCfg.AllowedRedirectURIs)
+		}
+		if !ov.codeTTL {
+			cfg.CodeTTL = envCfg.CodeTTL
+		}
+		if !ov.sessionTTL {
+			cfg.SessionTTL = envCfg.SessionTTL
+		}
+		if !ov.sessionMaxLifetime {
+			cfg.SessionMaxLifetime = envCfg.SessionMaxLifetime
+		}
+		if !ov.renewAfter {
+			cfg.RenewAfter = envCfg.RenewAfter
+		}
+		if !ov.appName {
+			cfg.AppName = envCfg.AppName
+		}
+		applyDefaultPaths(&cfg)
+		uris, valErr := cfg.Validate()
+		cfgErr := envErr
+		if cfgErr == nil {
+			cfgErr = valErr
+		}
+		s.cfg = cfg
+		s.allowedURIs = uris
+		s.configErr = cfgErr
+		s.mu.Unlock()
+	}
+	s.initMu.Unlock()
 
 	s.mu.RLock()
 	cfgErr := s.configErr
@@ -126,6 +246,7 @@ func From(ctx context.Context) *Service {
 
 // Config returns a copy of the active service configuration.
 func (s *Service) Config() Config {
+	s.ensureInitialized()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	cp := s.cfg
@@ -135,12 +256,14 @@ func (s *Service) Config() Config {
 
 // Store returns the backing Store.
 func (s *Service) Store() Store {
+	s.ensureInitialized()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.store
 }
 
 func (s *Service) state() (Config, []string, Store, error) {
+	s.ensureInitialized()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.cfg, s.allowedURIs, s.store, s.configErr
@@ -292,9 +415,11 @@ func (s *Service) ExchangeCodeForSession(
 	if len(code) != randomTokenLen {
 		return "", nil, ErrInvalidCode
 	}
-	if _, ok := ParsePlatform(string(platform)); !ok {
+	normalizedPlatform, ok := ParsePlatform(string(platform))
+	if !ok {
 		return "", nil, ErrInvalidPlatform
 	}
+	platform = normalizedPlatform
 
 	secret, err := randomSecret43()
 	if err != nil {
@@ -348,9 +473,11 @@ func (s *Service) CreateSession(ctx context.Context, userID string, platform Pla
 	if strings.TrimSpace(userID) == "" || len(userID) > maxUserIDBytes {
 		return nil, ErrInvalidUserID
 	}
-	if _, ok := ParsePlatform(string(platform)); !ok {
+	normalizedPlatform, ok := ParsePlatform(string(platform))
+	if !ok {
 		return nil, ErrInvalidPlatform
 	}
+	platform = normalizedPlatform
 
 	secret, err := randomSecret43()
 	if err != nil {
@@ -420,13 +547,19 @@ func (s *Service) ResolveSession(ctx context.Context, token string) (*ResolvedSe
 	}
 
 	effectiveExpiresAt := sess.ExpiresAt
+	if effectiveExpiresAt.After(maxExpiresAt) {
+		effectiveExpiresAt = maxExpiresAt
+	}
 	if now.Sub(sess.UpdatedAt) > cfg.RenewAfter {
 		desired := now.Add(cfg.SessionTTL)
 		if desired.After(maxExpiresAt) {
 			desired = maxExpiresAt
 		}
 		if desired.After(sess.ExpiresAt) {
-			if renewed, err := store.RenewSession(ctx, sess.ID, sess.UpdatedAt, desired, now); err == nil && renewed {
+			renewed, err := store.RenewSession(ctx, sess.ID, sess.UpdatedAt, desired, now)
+			if err != nil {
+				slog.ErrorContext(ctx, "mobileauth: session renewal failed", "session_id", sess.ID, "err", err)
+			} else if renewed {
 				effectiveExpiresAt = desired
 			}
 		}
@@ -568,8 +701,7 @@ func (s *Service) handleIssueCode(r *web.Request) *web.Response {
 		}
 		flat, err := parseBodyFormOrJSON(r, &body)
 		if err != nil {
-			return web.JSON(map[string]any{"error": "invalid_request", "message": "Malformed request body."}).
-				WithStatus(http.StatusBadRequest).WithHeader("Cache-Control", "no-store")
+			return bodyErrorResponse(err, "Malformed request body.")
 		}
 		if flat != nil {
 			redirectURI = flat["redirect_uri"]
@@ -602,24 +734,20 @@ func (s *Service) handleIssueCode(r *web.Request) *web.Response {
 		case errors.Is(err, ErrInvalidChallenge):
 			return web.JSON(map[string]any{"error": "invalid_challenge", "message": err.Error()}).
 				WithStatus(http.StatusBadRequest).WithHeader("Cache-Control", "no-store")
-		default:
+		case errors.Is(err, ErrInvalidUserID):
 			return web.JSON(map[string]any{"error": "invalid_request", "message": err.Error()}).
 				WithStatus(http.StatusBadRequest).WithHeader("Cache-Control", "no-store")
+		default:
+			return web.Fail(err)
 		}
 	}
 
 	if r.Method == http.MethodGet && responseMode != "json" && !r.WantsJSON() {
-		u, err := url.Parse(redirectURI)
+		target, err := buildRedirectURL(redirectURI, code, state)
 		if err != nil {
 			return web.Abort(http.StatusBadRequest)
 		}
-		q := u.Query()
-		q.Set("code", code)
-		if state != "" {
-			q.Set("state", state)
-		}
-		u.RawQuery = q.Encode()
-		return web.Redirect(u.String()).
+		return web.Redirect(target).
 			WithHeader("Cache-Control", "no-store").
 			WithHeader("Referrer-Policy", "no-referrer")
 	}
@@ -645,8 +773,7 @@ func (s *Service) handleExchange(r *web.Request) *web.Response {
 	}
 	flat, err := parseBodyFormOrJSON(r, &body)
 	if err != nil {
-		return web.JSON(map[string]any{"error": "invalid_request", "message": "Malformed request body."}).
-			WithStatus(http.StatusBadRequest).WithHeader("Cache-Control", "no-store")
+		return bodyErrorResponse(err, "Malformed request body.")
 	}
 	if flat != nil {
 		body.Code = flat["code"]
@@ -725,10 +852,7 @@ func (s *Service) handleLogout(r *web.Request) *web.Response {
 	}
 	flat, err := parseBodyFormOrJSON(r, &body)
 	if err != nil {
-		return web.JSON(map[string]any{
-			"error":   "invalid_request",
-			"message": "Malformed logout request body.",
-		}).WithStatus(http.StatusBadRequest).WithHeader("Cache-Control", "no-store")
+		return bodyErrorResponse(err, "Malformed logout request body.")
 	}
 	allDevices := body.AllDevices
 	if flat != nil && strings.EqualFold(flat["all_devices"], "true") {
@@ -764,7 +888,7 @@ func parseBodyFormOrJSON(r *web.Request, dst any) (map[string]string, error) {
 		return nil, err
 	}
 	if len(raw) > maxRequestBodyBytes {
-		return nil, errors.New("request body too large")
+		return nil, errBodyTooLarge
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return nil, nil
@@ -788,6 +912,55 @@ func parseBodyFormOrJSON(r *web.Request, dst any) (map[string]string, error) {
 		}
 	}
 	return flat, nil
+}
+
+func bodyErrorResponse(err error, malformedMsg string) *web.Response {
+	if errors.Is(err, errBodyTooLarge) {
+		return web.JSON(map[string]any{
+			"error":   "payload_too_large",
+			"message": "Request body too large.",
+		}).WithStatus(http.StatusRequestEntityTooLarge).WithHeader("Cache-Control", "no-store")
+	}
+	return web.JSON(map[string]any{
+		"error":   "invalid_request",
+		"message": malformedMsg,
+	}).WithStatus(http.StatusBadRequest).WithHeader("Cache-Control", "no-store")
+}
+
+func buildRedirectURL(redirectURI, code, state string) (string, error) {
+	u, err := url.Parse(redirectURI)
+	if err != nil {
+		return "", err
+	}
+	if u.RawQuery != "" {
+		if _, err := url.ParseQuery(u.RawQuery); err != nil {
+			return "", err
+		}
+	}
+	var parts []string
+	if u.RawQuery != "" {
+		for part := range strings.SplitSeq(u.RawQuery, "&") {
+			if part == "" {
+				continue
+			}
+			keyPart, _, _ := strings.Cut(part, "=")
+			key, err := url.QueryUnescape(keyPart)
+			if err != nil {
+				return "", err
+			}
+			if key == "code" || (state != "" && key == "state") {
+				continue
+			}
+			parts = append(parts, part)
+		}
+	}
+	parts = append(parts, "code="+url.QueryEscape(code))
+	if state != "" {
+		parts = append(parts, "state="+url.QueryEscape(state))
+	}
+	u.ForceQuery = false
+	u.RawQuery = strings.Join(parts, "&")
+	return u.String(), nil
 }
 
 type origWebRequestKey struct{}

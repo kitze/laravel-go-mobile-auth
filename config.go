@@ -5,6 +5,7 @@ package mobileauth
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/url"
 	"slices"
 	"strings"
@@ -100,10 +101,32 @@ func DefaultConfig() Config {
 	}
 }
 
-func configFromEnv(env *config.Env) Config {
+const (
+	maxDurationSeconds = int64(math.MaxInt64 / time.Second)
+	minDurationSeconds = int64(math.MinInt64 / time.Second)
+)
+
+func durationFromSeconds(name string, secs int) (time.Duration, error) {
+	s := int64(secs)
+	if s > maxDurationSeconds || s < minDurationSeconds {
+		return 0, fmt.Errorf("%w: %s value %d overflows duration", ErrInvalidConfig, name, secs)
+	}
+	return time.Duration(s) * time.Second, nil
+}
+
+func readEnvDuration(env *config.Env, name string, fallback time.Duration) (time.Duration, error) {
+	beforeErr := env.Err()
+	secs := env.Int(name, int(fallback/time.Second))
+	if beforeErr == nil && env.Err() != nil {
+		return 0, fmt.Errorf("%w: invalid %s: %v", ErrInvalidConfig, name, env.Err())
+	}
+	return durationFromSeconds(name, secs)
+}
+
+func configFromEnv(env *config.Env) (Config, error) {
 	cfg := DefaultConfig()
 	if env == nil {
-		return cfg
+		return cfg, nil
 	}
 
 	cfg.TokenPrefix = env.String("MOBILE_AUTH_TOKEN_PREFIX", DefaultTokenPrefix)
@@ -114,20 +137,22 @@ func configFromEnv(env *config.Env) Config {
 			}
 		}
 	}
-	if secs := env.Int("MOBILE_AUTH_CODE_TTL_SECS", int(DefaultCodeTTL/time.Second)); secs != 0 {
-		cfg.CodeTTL = time.Duration(secs) * time.Second
+
+	var err error
+	if cfg.CodeTTL, err = readEnvDuration(env, "MOBILE_AUTH_CODE_TTL_SECS", DefaultCodeTTL); err != nil {
+		return cfg, err
 	}
-	if secs := env.Int("MOBILE_AUTH_SESSION_TTL_SECS", int(DefaultSessionTTL/time.Second)); secs != 0 {
-		cfg.SessionTTL = time.Duration(secs) * time.Second
+	if cfg.SessionTTL, err = readEnvDuration(env, "MOBILE_AUTH_SESSION_TTL_SECS", DefaultSessionTTL); err != nil {
+		return cfg, err
 	}
-	if secs := env.Int("MOBILE_AUTH_SESSION_MAX_LIFETIME_SECS", int(DefaultSessionMaxLifetime/time.Second)); secs != 0 {
-		cfg.SessionMaxLifetime = time.Duration(secs) * time.Second
+	if cfg.SessionMaxLifetime, err = readEnvDuration(env, "MOBILE_AUTH_SESSION_MAX_LIFETIME_SECS", DefaultSessionMaxLifetime); err != nil {
+		return cfg, err
 	}
-	if secs := env.Int("MOBILE_AUTH_RENEW_AFTER_SECS", int(DefaultRenewAfter/time.Second)); secs != 0 {
-		cfg.RenewAfter = time.Duration(secs) * time.Second
+	if cfg.RenewAfter, err = readEnvDuration(env, "MOBILE_AUTH_RENEW_AFTER_SECS", DefaultRenewAfter); err != nil {
+		return cfg, err
 	}
 	cfg.AppName = env.String("APP_NAME", DefaultAppName)
-	return cfg
+	return cfg, nil
 }
 
 // Validate checks configuration invariants and returns the deduplicated allowlisted redirect URIs.
@@ -173,6 +198,11 @@ func (c Config) Validate() ([]string, error) {
 		}
 		if parsed.User != nil || parsed.Fragment != "" {
 			return nil, fmt.Errorf("%w: redirect URI must not contain userinfo or fragments: %s", ErrInvalidConfig, trimmed)
+		}
+		if parsed.RawQuery != "" {
+			if _, err := url.ParseQuery(parsed.RawQuery); err != nil {
+				return nil, fmt.Errorf("%w: invalid redirect URI query: %s", ErrInvalidConfig, trimmed)
+			}
 		}
 		if !slices.Contains(uris, trimmed) {
 			uris = append(uris, trimmed)
